@@ -11,6 +11,7 @@ import math
 import os
 import pickle
 import sqlite3
+import warnings
 
 import afterglowpy as grb  # noqa: F401
 import numpy as np
@@ -21,7 +22,10 @@ try:
 except ImportError:  # pragma: no cover
     cosmo = None  # type: ignore
 from astropy.time import TimeDelta
-from rubin_sim.data import get_baseline  # pylint: disable=import-error
+try:
+    from rubin_sim.data import get_baseline  # pylint: disable=import-error
+except ImportError:  # pragma: no cover
+    get_baseline = None  # type: ignore
 
 # from photUtils.Bandpass import Bandpass
 # from photUtils.Sed import Sed
@@ -30,13 +34,51 @@ try:
     from rubin_sim.photUtils.Bandpass import Bandpass
 except ImportError:  # pragma: no cover
     Bandpass = None  # type: ignore
-from scipy.integrate import simps
+from scipy.integrate import simpson
 from scipy.stats import rv_continuous
 from tqdm import tqdm
 
 # sys.path.append('/pbs/home/m/mmasson/lsst/orphans/orphans')
 from orphans.tools import ObsTime, galactic_extinction, time_coord
 from orphans.tools_rubin_sim import GRBObsTime, compute_mags, df_obs, real_obs
+
+
+# --- Redshift sampling (arXiv:1607.07875) -----------------------------------
+
+
+def _redshift_pdf(x):
+    """Differential GRB redshift kernel from arXiv:1607.07875 (unnormalized)."""
+    return (1 + 3.1 * x) / (1 + (x / 2.5) ** 3)
+
+
+class _RedshiftDistribution(rv_continuous):
+    """GRB redshift distribution, normalized by :func:`sample_redshifts`."""
+
+    def _pdf(self, x, const):
+        return (1.0 / const) * _redshift_pdf(x)
+
+
+def sample_redshifts(n, z_max, z_min=0.001):
+    """Draw ``n`` GRB redshifts on [z_min, z_max] (arXiv:1607.07875 PDF).
+
+    Parameters
+    ----------
+    n : int
+        Number of samples.
+    z_max : float
+        Upper bound of the redshift range.
+    z_min : float
+        Lower bound of the sampling range (default 0.001).
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of ``n`` sampled redshifts.
+    """
+    z_range = np.linspace(z_min, z_max, 100)
+    dist = _RedshiftDistribution(name="redshift_distribution", a=z_min)
+    norm_constant = simpson(_redshift_pdf(z_range), x=z_range)
+    return dist.rvs(const=norm_constant, size=n)
 
 
 def generate_configs(
@@ -87,17 +129,6 @@ def generate_configs(
         "z": 0.5,
     }  # Redshift
 
-    # redshift distribution according to arXiv:1607.07875
-    def z(x):
-        return (1 + 3.1 * x) / (1 + (x / 2.5) ** 3)
-
-    def normalisation(x):
-        return simps(z(x), x)
-
-    class z_distrib_gen(rv_continuous):
-        def _pdf(self, x, const):
-            return (1.0 / const) * z(x)
-
     if grb_type == "short":
         if filename is None:
             file = open("../data/simulations/configs_" + str(N) + ".pkl", "wb")
@@ -105,10 +136,7 @@ def generate_configs(
             file = open(f"{filename}.pkl", "wb")
 
         # redshift in the limits of GW detectors
-        z_range = np.linspace(0.001, 0.1, 100)
-        z_distrib = z_distrib_gen(name="redshift_distribution", a=0.001)
-        norm_constant = normalisation(z_range)
-        z_samples = z_distrib.rvs(const=norm_constant, size=N)
+        z_samples = sample_redshifts(N, z_max=0.1)
 
         all_dico = []
 
@@ -145,10 +173,7 @@ def generate_configs(
             file = open(f"{filename}.pkl", "wb")
 
         # redshift ~ SFR
-        z_range = np.linspace(0.001, 10, 100)
-        z_distrib = z_distrib_gen(name="redshift_distribution", a=0.001)
-        norm_constant = normalisation(z_range)
-        z_samples = z_distrib.rvs(const=norm_constant, size=N)
+        z_samples = sample_redshifts(N, z_max=10)
 
         all_dico = []
 
@@ -229,23 +254,13 @@ def old_generate_configs(
         file1 = open(f"{filename}_005_{N}.pkl", "wb")
         file2 = open(f"{filename}_015_{N}.pkl", "wb")
 
-    z_range = np.linspace(0.001, 0.1, 100)
+    warnings.warn(
+        "old_generate_configs is deprecated, use generate_configs instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 
-    def z(x):
-        return (1 + 3.1 * x) / (1 + (x / 2.5) ** 3)
-
-    def normalisation(x):
-        return simps(z(x), x)
-
-    class z_distrib_gen(rv_continuous):
-        def _pdf(self, x, const):
-            return (1.0 / const) * z(x)
-
-    z_distrib = z_distrib_gen(name="redshift_distribution", a=0.001)
-
-    norm_constant = normalisation(z_range)
-
-    z_samples = z_distrib.rvs(const=norm_constant, size=N)
+    z_samples = sample_redshifts(N, z_max=0.1)
 
     all_dico_005 = []
     all_dico_015 = []
@@ -444,30 +459,11 @@ def generate_pseudo_obs(
     :return: 1 Pickle file containing a dictionary for each config with the configuration, the GRB coordinates and observation date, the observed magnitude, the   limiting magnitude at the observation time and the filter used at the moment of the detection
     """
 
-    # or replace with any local file you want to use
-    baseline_db = get_baseline()
-    print(baseline_db)
+    # Load the Rubin baseline survey and LSST throughput curves (once)
+    df = _load_baseline_observations()
+    lsst = _load_lsst_throughputs(path_data)
 
-    conn = sqlite3.connect(baseline_db)
-
-    # In the near future, 'summaryallprops' will be replaced with 'observations'
-    df = pd.read_sql("select * from observations;", conn)
-
-    conn.close()
-
-    # path_data = '/home/masson/rubin_sim_data'
-    fdir = os.path.join(path_data, "throughputs", "baseline")
-
-    # Read the throughput curves
-    filterlist = ["u", "g", "r", "i", "z", "y"]
-    filtercolors = {"u": "b", "g": "c", "r": "g", "i": "orange", "z": "r", "y": "m"}
-
-    lsst = {}
-    for f in filterlist:
-        lsst[f] = Bandpass()
-        lsst[f].readThroughput(os.path.join(fdir, f"total_{f}.dat"))
-
-    if filename_in == None:
+    if filename_in is None:
         # file_open = open('../data/simulations/simulations_' + jetType + '_' + str(thetaC) + '_' + str(N) + '.pkl', 'rb')
         file_open = open(
             "../data/simulations/simulations_" + jetType + "_" + str(N) + ".pkl", "rb"
@@ -481,7 +477,7 @@ def generate_pseudo_obs(
     configs = configs[(configs["axis"] == axis) & (configs["t_obs"] > 7.0)]
     # configs = configs[configs['mag_min']<22]
 
-    if filename_out == None:
+    if filename_out is None:
         # file = open('../data/pseudo_obs/pseudo_obs_' + jetType + '_' + str(thetaC) + '_' + str(N) + '.pkl', 'wb')
         file = open(
             "../data/pseudo_obs/pseudo_obs_" + jetType + "_" + str(N) + ".pkl", "wb"
@@ -489,150 +485,113 @@ def generate_pseudo_obs(
     else:
         file = open(f"{filename_out}.pkl", "wb")
 
-    # dictionary containing all the GRB information
-    LC = {
-        "config": {},  # Dictionary Z
-        "grb_time": 0,  # GRB observation date
-        "grb_coord": 0,  # GRB ra/dec coordinates
-        "time": [],  # Time of each detection
-        "mags": [],  # Magnitude of the detection
-        "filt": [],  # Filter used at the moment of the detection
-        "mags_lim": [],  # Limiting magnitude of the detection at the observation time
-        "mags_err": [],
-    }  # Error on the magnitude
-
     all_LC = []
 
     for config in tqdm(configs["config"]):
-        Z = config
-        # print(Z)
-
-        # Time in mjd and ra/dec coordinates of the GRB
-        grb_time, grb_coord = time_coord()
-        # print(grb_time.isot, grb_coord.to_string('hmsdms'))
-
-        # grb_time = 61402.36838867448
-        # grb_time = Time(grb_datetime, format='mjd', scale='utc')
-
-        # grb_ra = "03h38m30.03464941s"
-        # grb_dec = "-54d36m49.59379716s"
-        # grb_coord = SkyCoord(grb_ra, grb_dec, frame='icrs')
-
-        # Observe t_before days before and t_after days after
-        t_before = TimeDelta(20, format="jd")
-        t_after = TimeDelta(365, format="jd")
-        obs_start = grb_time - t_before
-        obs_end = grb_time + t_after
-
-        # Get time span
-        df_time = df[
-            (df["observationStartMJD"] > obs_start.mjd)
-            & (df["observationStartMJD"] < obs_end.mjd)
-        ]
-
-        # Angular separation with SkyCoord.separation
-        # Rubin FOV is 47 square degree for a 3.5-degree diameter, hence 1.7 deg separation radius.
-        df_time["Separation"] = (
-            SkyCoord(df_time["fieldRA"], df_time["fieldDec"], unit="deg")
-            .separation(grb_coord)
-            .degree
-        )
-        df_sky = df_time[df_time["Separation"] < 1.7]
-
-        # print(df_sky)
-
-        time_bins = GRBObsTime(df_sky, grb_time)
-
-        # print(time_bins.to_dict())
-
-        obs_list = df_obs(Z, df_sky, time_bins, lsst)
-
-        y_mags = []  # magnitude with extinction
-
-        a_lambda_u, a_lambda_g, a_lambda_r, a_lambda_i, a_lambda_z, a_lambda_y = (
-            galactic_extinction(grb_coord, path_dustmaps)
-        )
-
-        # If there is no observation, let's go to the next configuration
-        if len(obs_list) == 0:
-            all_LC.append(0)
-            continue
-
-        else:
-            obs_df = pd.concat(obs_list)
-
-            obs_df["observationId"] = df_sky["observationId"]
-
-            x_times, y_mags_without_ext, z_colors, mags_lim, mags_err = real_obs(
-                obs_df, df_sky, time_bins, grb_time, lsst
-            )
-
-            if extinction == True:
-                for i in range(len(y_mags_without_ext)):
-                    if z_colors[i] == "b":
-                        y_mags.append(y_mags_without_ext[i] + a_lambda_u)
-                    elif z_colors[i] == "c":
-                        y_mags.append(y_mags_without_ext[i] + a_lambda_g)
-                    elif z_colors[i] == "g":
-                        y_mags.append(y_mags_without_ext[i] + a_lambda_r)
-                    elif z_colors[i] == "orange":
-                        y_mags.append(y_mags_without_ext[i] + a_lambda_i)
-                    elif z_colors[i] == "r":
-                        y_mags.append(y_mags_without_ext[i] + a_lambda_z)
-                    else:
-                        y_mags.append(y_mags_without_ext[i] + a_lambda_y)
-
-                LC["mags"] = y_mags
-
-            elif extinction == False:
-                LC["mags"] = y_mags_without_ext
-
-            LC["config"] = Z
-            LC["grb_time"] = grb_time.isot
-            LC["grb_coord"] = grb_coord.to_string("hmsdms")
-            LC["time"] = x_times
-            LC["filt"] = z_colors
-            LC["mags_lim"] = mags_lim
-            LC["mags_err"] = list(np.array(mags_err)[:, 0, 0])
-
-            all_LC.append(LC.copy())
+        lc = _pseudo_obs_for_config(config, df, lsst, path_dustmaps, extinction)
+        all_LC.append(0 if lc is None else lc)
 
     pickle.dump(all_LC, file)
     file.close()
 
 
-def generate_one_pseudo_obs(config, path_data, path_dustmaps, extinction=True):
-    """Generate one pseudo-observation of the light curve for a given configuration
+def _load_baseline_observations():
+    """Load the Rubin baseline observation table.
 
-    :param config: configuration in a dictionary
-    :param extinction: whether you want to take into account the galactic extinction or not. Takes the values 'True' or 'False', default is 'True'
-
-    :return: a dictionary for each config with the configuration, the GRB coordinates and observation date, the observed magnitude, the limiting magnitude at the observation time and the filter used at the moment of the detection
+    Returns
+    -------
+    pandas.DataFrame
+        The ``observations`` table of the Rubin baseline survey.
     """
-
+    if get_baseline is None:  # pragma: no cover
+        raise ImportError("rubin_sim is required to load the baseline survey")
     # or replace with any local file you want to use
     baseline_db = get_baseline()
     print(baseline_db)
-
     conn = sqlite3.connect(baseline_db)
 
     # In the near future, 'summaryallprops' will be replaced with 'observations'
     df = pd.read_sql("select * from observations;", conn)
-
     conn.close()
+    return df
 
-    # path_data = '/home/masson/rubin_sim_data'
+
+_LSST_FILTERS = ["u", "g", "r", "i", "z", "y"]
+
+
+def _load_lsst_throughputs(path_data):
+    """Read the LSST baseline throughput curves into ``Bandpass`` objects.
+
+    Parameters
+    ----------
+    path_data : str
+        Path to the rubin_sim data directory (e.g. ``$RUBIN_SIM_DATA``).
+
+    Returns
+    -------
+    dict
+        Mapping of filter name (``'u'``, ``'g'``, ...) to ``Bandpass``.
+    """
     fdir = os.path.join(path_data, "throughputs", "baseline")
-
-    # Read the throughput curves
-    filterlist = ["u", "g", "r", "i", "z", "y"]
-    filtercolors = {"u": "b", "g": "c", "r": "g", "i": "orange", "z": "r", "y": "m"}
-
     lsst = {}
-    for f in filterlist:
-        lsst[f] = Bandpass()
-        lsst[f].readThroughput(os.path.join(fdir, f"total_{f}.dat"))
+    for filt in _LSST_FILTERS:
+        lsst[filt] = Bandpass()
+        lsst[filt].readThroughput(os.path.join(fdir, f"total_{filt}.dat"))
+    return lsst
 
+
+def _apply_extinction(mags, colors, a_lambda):
+    """Add Galactic extinction to magnitudes per photometric filter color.
+
+    Parameters
+    ----------
+    mags : list
+        Magnitudes without extinction.
+    colors : list
+        Matplotlib colors produced from :data:`_LSST_FILTERS` (u->b, g->c, ...).
+    a_lambda : tuple
+        Extinction values (a_u, a_g, a_r, a_i, a_z, a_y) in magnitudes.
+
+    Returns
+    -------
+    list
+        Magnitudes with Galactic extinction applied.
+    """
+    a_map = {
+        "b": a_lambda[0],  # u band
+        "c": a_lambda[1],  # g band
+        "g": a_lambda[2],  # r band
+        "orange": a_lambda[3],  # i band
+        "r": a_lambda[4],  # z band
+    }
+    return [m + a_map.get(color, a_lambda[5]) for m, color in zip(mags, colors)]
+
+
+def _pseudo_obs_for_config(config, df, lsst, path_dustmaps, extinction=True):
+    """Build the pseudo-observation dictionary for a single GRB configuration.
+
+    This is the shared core of :func:`generate_pseudo_obs` and
+    :func:`generate_one_pseudo_obs`.
+
+    Parameters
+    ----------
+    config : dict
+        Afterglowpy-compatible GRB configuration.
+    df : pandas.DataFrame
+        Baseline survey observations (:func:`_load_baseline_observations`).
+    lsst : dict
+        LSST bandpasses (:func:`_load_lsst_throughputs`).
+    path_dustmaps : str
+        Path to the galactic-extinction conversion table.
+    extinction : bool
+        Apply Galactic extinction. Default True.
+
+    Returns
+    -------
+    dict or None
+        The pseudo-observation dictionary, or ``None`` if the GRB is not
+        present in any Rubin observation within +/- 1.7 degrees of its position.
+    """
     # dictionary containing all the GRB information
     LC = {
         "config": config,  # Dictionary Z
@@ -644,8 +603,6 @@ def generate_one_pseudo_obs(config, path_data, path_dustmaps, extinction=True):
         "mags_lim": [],  # Limiting magnitude of the detection at the observation time
         "mags_err": [],
     }  # Error on the magnitude
-
-    print(config)
 
     # Time in mjd and ra/dec coordinates of the GRB
     grb_time, grb_coord = time_coord()
@@ -675,50 +632,53 @@ def generate_one_pseudo_obs(config, path_data, path_dustmaps, extinction=True):
 
     obs_list = df_obs(config, df_sky, time_bins, lsst)
 
-    y_mags = []  # magnitude with extinction
+    a_lambda = galactic_extinction(grb_coord, path_dustmaps)
 
-    a_lambda_u, a_lambda_g, a_lambda_r, a_lambda_i, a_lambda_z, a_lambda_y = (
-        galactic_extinction(grb_coord, path_dustmaps)
+    # If there is no observation, there is nothing to record
+    if len(obs_list) == 0:
+        return None
+
+    obs_df = pd.concat(obs_list)
+
+    obs_df["observationId"] = df_sky["observationId"]
+
+    x_times, y_mags_without_ext, z_colors, mags_lim, mags_err = real_obs(
+        obs_df, df_sky, time_bins, grb_time, lsst
     )
 
-    # If there is no observation, let's go to the next configuration
-    if len(obs_list) == 0:
-        return "no observation"
-
+    if extinction:
+        LC["mags"] = _apply_extinction(y_mags_without_ext, z_colors, a_lambda)
     else:
-        obs_df = pd.concat(obs_list)
+        LC["mags"] = y_mags_without_ext
 
-        obs_df["observationId"] = df_sky["observationId"]
+    LC["config"] = config
+    LC["grb_time"] = grb_time.isot
+    LC["grb_coord"] = grb_coord.to_string("hmsdms")
+    LC["time"] = x_times
+    LC["filt"] = z_colors
+    LC["mags_lim"] = mags_lim
+    LC["mags_err"] = list(np.array(mags_err)[:, 0, 0])
 
-        x_times, y_mags_without_ext, z_colors, mags_lim, mags_err = real_obs(
-            obs_df, df_sky, time_bins, grb_time, lsst
-        )
+    return LC
 
-        if extinction == True:
-            for i in range(len(y_mags_without_ext)):
-                if z_colors[i] == "b":
-                    y_mags.append(y_mags_without_ext[i] + a_lambda_u)
-                elif z_colors[i] == "c":
-                    y_mags.append(y_mags_without_ext[i] + a_lambda_g)
-                elif z_colors[i] == "g":
-                    y_mags.append(y_mags_without_ext[i] + a_lambda_r)
-                elif z_colors[i] == "orange":
-                    y_mags.append(y_mags_without_ext[i] + a_lambda_i)
-                elif z_colors[i] == "r":
-                    y_mags.append(y_mags_without_ext[i] + a_lambda_z)
-                else:
-                    y_mags.append(y_mags_without_ext[i] + a_lambda_y)
-            LC["mags"] = y_mags
 
-        elif extinction == False:
-            LC["mags"] = y_mags_without_ext
+def generate_one_pseudo_obs(config, path_data, path_dustmaps, extinction=True):
+    """Generate one pseudo-observation of the light curve for a given configuration
 
-        LC["config"] = config
-        LC["grb_time"] = grb_time.isot
-        LC["grb_coord"] = grb_coord.to_string("hmsdms")
-        LC["time"] = x_times
-        LC["filt"] = z_colors
-        LC["mags_lim"] = mags_lim
-        LC["mags_err"] = list(np.array(mags_err)[:, 0, 0])
+    :param config: configuration in a dictionary
+    :param path_data: path of the rubin_sim data directory
+    :param path_dustmaps: path of the galactic-extinction conversion table
+    :param extinction: whether you want to take into account the galactic extinction or not. Takes the values 'True' or 'False', default is 'True'
 
-        return LC
+    :return: a dictionary for each config with the configuration, the GRB coordinates and observation date, the observed magnitude, the limiting magnitude at the observation time and the filter used at the moment of the detection
+    """
+
+    df = _load_baseline_observations()
+    lsst = _load_lsst_throughputs(path_data)
+
+    print(config)
+
+    lc = _pseudo_obs_for_config(config, df, lsst, path_dustmaps, extinction)
+    if lc is None:
+        return "no observation"
+    return lc
