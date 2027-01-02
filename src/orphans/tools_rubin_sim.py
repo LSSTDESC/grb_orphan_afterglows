@@ -21,11 +21,20 @@ import os
 #from photUtils.Bandpass import Bandpass
 #from photUtils.Sed import Sed
 #from data import get_baseline
-import rubin_sim.photUtils.PhotometricParameters as PhotometricParameters
-from rubin_sim.photUtils import calcMagError_m5
-from rubin_sim.photUtils.Bandpass import Bandpass
-from rubin_sim.photUtils.Sed import Sed
-from rubin_sim.data import get_baseline
+try:
+    import rubin_sim.photUtils.PhotometricParameters as PhotometricParameters
+    from rubin_sim.photUtils import calcMagError_m5
+    from rubin_sim.photUtils.Bandpass import Bandpass
+    from rubin_sim.photUtils.Sed import Sed
+    from rubin_sim.data import get_baseline
+except ImportError:  # pragma: no cover
+    # rubin_sim is an optional dependency; importing this module must not fail
+    # without it (the functions below will raise at call time instead).
+    PhotometricParameters = None  # type: ignore
+    calcMagError_m5 = None  # type: ignore
+    Bandpass = None  # type: ignore
+    Sed = None  # type: ignore
+    get_baseline = None  # type: ignore
 
 #sys.path.append('/pbs/home/m/mmasson/lsst/orphans/orphans')
 

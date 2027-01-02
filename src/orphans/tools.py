@@ -71,29 +71,26 @@ def ObsTime(t, mag):
 
     Parameters
     ----------
-    t : `list`
-        duration for which the light curve is calculated
-    mag : `list`
+    t : array‑like
+        times (seconds) for which the light curve is calculated
+    mag : array‑like
         magnitude of the light curve at each time
 
     Returns
     -------
     dt : `float`
-        observability duration
+        observability duration in days (0 if never brighter than 24.5)
     """
-    index = []
-    for i in range(len(mag) - 1):
-        if mag[i] < 24.5:
-            index.append(i)
-    if not index:
-        return 0
-    else:
-        dt = (t[max(index)] - t[min(index)]) * grb.sec2day
-        return dt
+    idx = np.where(np.asarray(mag) < 24.5)[0]
+    if idx.size == 0:
+        return 0.0
+    return (t[idx.max()] - t[idx.min()]) * grb.sec2day
 
 
 def obs_duration_th(t, mag):
     """Observability duration (days) for a light curve where mag < 24.5.
+
+    Thin alias of :func:`ObsTime`.
 
     Parameters
     ----------
@@ -107,10 +104,7 @@ def obs_duration_th(t, mag):
     float
         Duration in days (0 if never brighter than 24.5).
     """
-    idx = np.where(np.asarray(mag) < 24.5)[0]
-    if idx.size == 0:
-        return 0.0
-    return (t[idx.max()] - t[idx.min()]) * grb.sec2day
+    return ObsTime(t, mag)
 
 
 def time_coord():
